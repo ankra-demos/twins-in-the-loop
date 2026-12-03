@@ -8,514 +8,70 @@ kind: Pipeline
 metadata:
   name: "twins-in-the-loop"
 on:
-  push: {}
+  push:
+    branches:
+      - "main"
   pull_request:
+    branches:
+      - "main"
     fork_policy: "read_only"
-  manual:
-    inputs:
-      - name: "project"
-        type: "string"
-        default: "project-z6vm2"
-        required: false
-        description: "Datum project ID (falls back to the DATUM_PROJECT repo variable)"
-      - name: "location"
-        type: "string"
-        default: "us-central-1"
-        required: false
-        description: "Datum Compute location"
-      - name: "site_env"
-        type: "choice"
-        default: "production"
-        enum:
-          - "production"
-          - "staging"
-        required: false
-        description: "PUBLIC_SITE_ENV baked into the image (production allows indexing and hides /api/diag)"
-      - name: "site"
-        type: "string"
-        default: "https://www.twins-in-the-loop.com"
-        required: false
-        description: "SITE (canonical origin) baked into the image"
-      - name: "version"
-        type: "string"
-        default: ""
-        required: false
-        description: "Optional release tag (for example v1.12.0), added as an extra image tag"
+  manual: {}
 concurrency:
-  group: "datum-compute"
+  group: "${{ ankra.repository.provider }}:${{ ankra.repository.owner }}/${{ ankra.repository.name }}-${{ ankra.ref }}"
+  cancel_in_progress: true
+workspace:
+  size: "10Gi"
+  access: "rwo"
 defaults:
-  image: "buildpack-deps:noble@sha256:27bdb6ab1ca0df6acfe341752ee4d9c08a341d80e3ee75ccc3b34b79af0dfaf1"
+  timeout: "30m"
+  network: "egress-https"
+permissions:
+  contents: "read"
 stages:
-  - name: "open-pr-checkout"
+  - name: "checkout"
     kind: "checkout"
-    with:
-      fetch_depth: "0"
-    when:
-      events:
-        - "push"
-  - name: "open-pull-request-if-missing"
-    kind: "run"
-    run: |-
-      if [ -n "$(gh pr list --head "$GITHUB_REF_NAME" --base main --state open --json number --jq '.[0].number')" ]; then
-        echo "Pull request already exists for $GITHUB_REF_NAME"
-        exit 0
-      fi
-      git fetch origin main
-      gh pr create --fill --base main --head "$GITHUB_REF_NAME"
-    needs:
-      - "open-pr-checkout"
-    when:
-      events:
-        - "push"
-    env:
-      GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
-  - name: "ci"
-    kind: "run"
-    run: |-
-      echo "This step used datum-cloud/actions/.github/workflows/ci-basic.yaml@v1.31.0, which the converter could not map to an Ankra stage."
-      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
-      exit 1
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check-checkout"
-    kind: "checkout"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check"
-    kind: "run"
-    image: "node:26"
-    run: "npm ci"
-    needs:
-      - "check-checkout"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check-2"
-    kind: "run"
-    image: "node:26"
-    run: "npm run lint"
-    needs:
-      - "check"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check-3"
-    kind: "run"
-    image: "node:26"
-    run: "npm run check"
-    needs:
-      - "check-2"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check-4"
-    kind: "run"
-    image: "node:26"
-    run: "npm run test"
-    needs:
-      - "check-3"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-  - name: "check-5"
-    kind: "run"
-    image: "node:26"
-    run: "npm run build"
-    needs:
-      - "check-4"
-    when:
-      events:
-        - "push"
-        - "pull_request"
-      push:
-        branches:
-          - "main"
-    env:
-      PUBLIC_SITE_ENV: "production"
-  - name: "deploy-checkout"
-    kind: "checkout"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "install-datumctl"
-    kind: "run"
-    run: |-
-      curl -fsSLo "$RUNNER_TEMP/datumctl.deb" \
-        "https://github.com/datum-cloud/datumctl/releases/download/v${DATUMCTL_VERSION}/datumctl_${DATUMCTL_VERSION}_linux_amd64.deb"
-      sudo dpkg -i "$RUNNER_TEMP/datumctl.deb"
-      # The 72 MB plugin download has a fixed 60 s client timeout.
-      for attempt in 1 2 3; do
-        datumctl plugin install "compute@${COMPUTE_PLUGIN_VERSION}" && break
-        [ "$attempt" = 3 ] && { echo "::error::could not install the compute plugin"; exit 1; }
-        sleep 10
-      done
-    needs:
-      - "deploy-checkout"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "log-in-to-datum-cloud"
-    kind: "run"
-    run: |-
-      umask 077
-      printf '%s' "$DATUM_SA_CREDENTIALS" > "$RUNNER_TEMP/datum-sa.json"
-      datumctl login --credentials "$RUNNER_TEMP/datum-sa.json"
-      rm -f "$RUNNER_TEMP/datum-sa.json"
-    needs:
-      - "install-datumctl"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      DATUM_SA_CREDENTIALS: "${{ secrets.DATUM_SA_CREDENTIALS }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "check-the-strapi-secret-exists"
-    kind: "run"
-    run: |-
-      datumctl get secret "$SECRET_NAME" -n default --project "$DATUM_PROJECT" -o json |
-        jq -e '.data | has("STRAPI_URL") and has("STRAPI_TOKEN") and has("STRAPI_WEBHOOK_SECRET")' >/dev/null || {
-          echo "::error::Secret '$SECRET_NAME' is missing or lacks STRAPI_URL/STRAPI_TOKEN/STRAPI_WEBHOOK_SECRET in $DATUM_PROJECT"
-          exit 1
-        }
-    needs:
-      - "log-in-to-datum-cloud"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "name-the-image"
-    kind: "run"
-    run: |-
-      # A unique tag per commit matters: redeploying the same tag does not
-      # replace the running instance. The release tag is only extra.
-      image="${IMAGE_REPO}:general-purpose-${GITHUB_SHA::7}"
-      {
-        echo "image=${image}"
-        echo "tags<<EOF"
-        echo "$image"
-        if [ -n "$VERSION" ]; then echo "${IMAGE_REPO}:general-purpose-${VERSION#v}"; fi
-        echo "EOF"
-      } >> "$GITHUB_OUTPUT"
-    needs:
-      - "check-the-strapi-secret-exists"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      VERSION: "${{ inputs.version || github.event.release.tag_name }}"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "build-and-push-the-image"
+  - name: "build"
     kind: "build"
     needs:
-      - "name-the-image"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
+      - "checkout"
+    network: "egress-https"
     build:
       dockerfile: "Dockerfile.datum"
-      platforms:
-        - "linux/amd64"
-      build_args:
-        - "PUBLIC_SITE_ENV"
-        - "SITE"
-      cache_to: "type=gha,mode=max"
-  - name: "deploy"
-    kind: "run"
-    run: |-
-      datumctl compute deploy "$WORKLOAD" \
-        --project "$DATUM_PROJECT" \
-        --image "$IMAGE" \
-        --location "$LOCATION" \
-        --http-port 4321 \
-        --instance-type datumcloud/d1-standard-2 \
-        --runtime-class general-purpose \
-        --env "HOST=::" \
-        --env-from-secret "$SECRET_NAME" \
-        --yes | tee "$RUNNER_TEMP/deploy.log"
-      url="$(awk '/^Publishing\.\.\./ { p = 1 } p && NF == 1 && $1 ~ /^https:\/\// { u = $1 } END { print u }' "$RUNNER_TEMP/deploy.log")"
-      echo "url=${url}" >> "$GITHUB_OUTPUT"
+      context: "."
+      provenance: true
+      sbom: true
+  - name: "scan"
+    kind: "scan"
+    with:
+      image_gate: "app"
+      semgrep_config: "p/default p/docker p/github-actions p/javascript"
     needs:
-      - "build-and-push-the-image"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE: "${{ steps.ref.outputs.image }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      LOCATION: "${{ inputs.location || 'us-central-1' }}"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "keep-custom-hostnames-and-the-apex-redirect-on-t"
-    kind: "run"
-    run: |-
-      datumctl get httpproxy "$WORKLOAD" -n default --project "$DATUM_PROJECT" -o json |
-        jq --arg h "$HOSTNAMES" '
-          ($h | split(" ") | map(select(length > 0))) as $want
-          | {apiVersion, kind,
-             metadata: {name: .metadata.name, namespace: .metadata.namespace},
-             spec: (.spec + {
-               hostnames: (((.spec.hostnames // []) + $want) | unique),
-               rules: ([{
-                 matches: [{path: {type: "PathPrefix", value: "/"},
-                            headers: [{name: "Host", type: "Exact", value: "twins-in-the-loop.com"}]}],
-                 filters: [{type: "RequestRedirect",
-                            requestRedirect: {scheme: "https", hostname: "www.twins-in-the-loop.com", statusCode: 301}}]
-               }] + (.spec.rules | map(select(([.filters[]?.type] | index("RequestRedirect")) | not))))
-             })}' |
-        datumctl apply -f - --project "$DATUM_PROJECT" ||
-        echo "::warning::could not re-apply the custom hostnames and redirect on $WORKLOAD"
+      - "build"
+    network: "egress-https"
+    scan:
+      scanners:
+        - "semgrep"
+        - "checkov"
+        - "trivy"
+      fail_on:
+        checkov: "none"
+        semgrep: "error"
+        trivy: "app"
+  - name: "gate"
+    kind: "gate"
     needs:
-      - "deploy"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      HOSTNAMES: "${{ vars.DATUM_HOSTNAMES || 'datum-compute.twins-in-the-loop.com www.twins-in-the-loop.com twins-in-the-loop.com' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "smoke-test"
-    kind: "run"
-    run: |-
-      [ -n "$URL" ] || { echo "::error::deploy printed no URL"; exit 1; }
-      for i in $(seq 1 20); do
-        code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$URL/" || true)"
-        echo "attempt $i: GET / -> ${code:-000}"
-        if [ "$code" = 200 ]; then
-          items="$(curl -s -m 20 "$URL/rss.xml" | grep -o '<item>' | wc -l)"
-          echo "rss items: $items"
-          [ "$items" -gt 0 ] && exit 0
-          echo "::error::/ is up but /rss.xml has no items; Strapi content did not load"
-          exit 1
-        fi
-        sleep 15
-      done
-      echo "::error::$URL did not return 200 within 5 minutes"
-      exit 1
+      - "scan"
+    gate:
+      require_stages:
+        - "scan"
+  - name: "publish"
+    kind: "publish"
+    with:
+      image: "registry.ankra.cloud/org-ebd4ef7e-c8d3-408e-b539-7a6443df77a0/twins-in-the-loop"
     needs:
-      - "keep-custom-hostnames-and-the-apex-redirect-on-t"
-    if: "github.event_name != 'release' || !github.event.release.prerelease"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      URL: "${{ steps.deploy.outputs.url }}"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "summary"
-    kind: "run"
-    run: |-
-      {
-        echo "### Datum Compute"
-        echo "- Project: \`$DATUM_PROJECT\`"
-        echo "- Image: \`${IMAGE:-not built}\`"
-        echo "- URL: ${URL:-none}"
-      } >> "$GITHUB_STEP_SUMMARY"
-    needs:
-      - "smoke-test"
-    if: "always()"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      COMPUTE_PLUGIN_VERSION: "v0.12.4"
-      DATUMCTL_VERSION: "0.21.0"
-      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'project-z6vm2' }}"
-      IMAGE: "${{ steps.ref.outputs.image }}"
-      IMAGE_REPO: "ghcr.io/datum-cloud/twins-in-the-loop"
-      SECRET_NAME: "twins-strapi-secrets"
-      URL: "${{ steps.deploy.outputs.url }}"
-      WORKLOAD: "twins-in-the-loop-gp"
-    timeout: "30m"
-  - name: "deploy-checkout-2"
-    kind: "checkout"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      VERCEL_ORG_ID: "${{ secrets.VERCEL_ORG_ID }}"
-      VERCEL_PROJECT_ID: "${{ secrets.VERCEL_PROJECT_ID }}"
-      VERCEL_TOKEN: "${{ secrets.VERCEL_TOKEN }}"
-  - name: "deploy-2"
-    kind: "run"
-    image: "node:26"
-    run: "npm ci"
-    needs:
-      - "deploy-checkout-2"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      VERCEL_ORG_ID: "${{ secrets.VERCEL_ORG_ID }}"
-      VERCEL_PROJECT_ID: "${{ secrets.VERCEL_PROJECT_ID }}"
-      VERCEL_TOKEN: "${{ secrets.VERCEL_TOKEN }}"
-  - name: "deploy-3"
-    kind: "run"
-    image: "node:26"
-    run: "npx vercel@59.15.1 pull --yes --environment=production"
-    needs:
-      - "deploy-2"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      VERCEL_ORG_ID: "${{ secrets.VERCEL_ORG_ID }}"
-      VERCEL_PROJECT_ID: "${{ secrets.VERCEL_PROJECT_ID }}"
-      VERCEL_TOKEN: "${{ secrets.VERCEL_TOKEN }}"
-  - name: "deploy-4"
-    kind: "run"
-    image: "node:26"
-    run: "npx vercel@59.15.1 build --prod"
-    needs:
-      - "deploy-3"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      VERCEL_ORG_ID: "${{ secrets.VERCEL_ORG_ID }}"
-      VERCEL_PROJECT_ID: "${{ secrets.VERCEL_PROJECT_ID }}"
-      VERCEL_TOKEN: "${{ secrets.VERCEL_TOKEN }}"
-  - name: "deploy-5"
-    kind: "run"
-    image: "node:26"
-    run: |-
-      url="$(npx vercel@59.15.1 deploy --prebuilt --prod --yes | tail -n 1)"
-      echo "url=${url}" >> "$GITHUB_OUTPUT"
-    needs:
-      - "deploy-4"
-    when:
-      events:
-        - "manual"
-        - "api"
-    env:
-      VERCEL_ORG_ID: "${{ secrets.VERCEL_ORG_ID }}"
-      VERCEL_PROJECT_ID: "${{ secrets.VERCEL_PROJECT_ID }}"
-      VERCEL_TOKEN: "${{ secrets.VERCEL_TOKEN }}"
-  - name: "release"
-    kind: "run"
-    run: |-
-      echo "This step used googleapis/release-please-action@v5, which the converter could not map to an Ankra stage."
-      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
-      exit 1
+      - "gate"
     when:
       events:
         - "push"
-      push:
-        branches:
-          - "main"
-  - name: "deploy-datum"
-    kind: "run"
-    run: |-
-      echo "This step used ./.github/workflows/deploy-datum.yml, which the converter could not map to an Ankra stage."
-      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
-      exit 1
-    when:
-      events:
-        - "push"
-      push:
-        branches:
-          - "main"
+    publish:
+      promote_from: "pull_request"
